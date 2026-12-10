@@ -7,6 +7,8 @@ import {
   ClipboardCheck,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileWarning,
   Gauge,
   Home,
@@ -20,6 +22,7 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
@@ -29,6 +32,8 @@ import {
   PRESETS,
   buildDossier,
   checkRegistry,
+  getLocalTodayDate,
+  isRecognizedFoodLabel,
   normalizeLabel,
   runAudit,
   type AuditMode,
@@ -59,9 +64,11 @@ export const Route = createFileRoute("/")({
       { name: "twitter:card", content: "summary_large_image" },
     ],
   }),
-  validateSearch: (search: Record<string, unknown>): { view?: View } => {
+  validateSearch: (search: Record<string, unknown>): { view?: View; invalidView?: string } => {
     const view = search["view"];
-    return isView(view) && view !== "home" ? { view } : {};
+    if (isView(view)) return view === "home" ? {} : { view };
+    if (typeof view === "string" && view.trim() !== "") return { invalidView: view.trim() };
+    return {};
   },
   component: Index,
 });
@@ -94,7 +101,7 @@ function PresetIcon({ name }: { name: PresetKey }) {
 }
 
 const GEMINI_PROMPT = `You are a food label OCR auditor for India. Read this packaged food label photo and return STRICT JSON only (no markdown) with exactly these keys:
-"product_name" (string), "manufacturer" (string, name and address), "fssai_license" (string, the 14-digit number), "batch_number" (string), "mfg_date" (string, YYYY-MM-DD), "expiry_date" (string, YYYY-MM-DD), "mrp" (string, exactly as printed including any "incl. of all taxes" text), "net_quantity" (string, e.g. "150 g"), "veg_nonveg_logo" (boolean), "added_sugars_declared" (boolean), "trans_fat_declared" (boolean), "allergen_declared" (boolean), "customer_care" (string).
+"is_food_label" (boolean, true only if the image actually shows a packaged food or beverage label), "product_name" (string), "manufacturer" (string, name and address), "fssai_license" (string, the 14-digit number), "batch_number" (string), "mfg_date" (string, YYYY-MM-DD), "expiry_date" (string, YYYY-MM-DD), "mrp" (string, exactly as printed including any "incl. of all taxes" text), "net_quantity" (string, e.g. "150 g"), "veg_nonveg_logo" (boolean), "added_sugars_declared" (boolean), "trans_fat_declared" (boolean), "allergen_declared" (boolean), "customer_care" (string).
 Use an empty string for any text field that is not visible and false for any declaration that is not visible.`;
 
 async function scanWithGemini(apiKey: string, dataUrl: string): Promise<LabelData> {
@@ -114,30 +121,48 @@ async function scanWithGemini(apiKey: string, dataUrl: string): Promise<LabelDat
       }),
     },
   );
-  if (!response.ok) throw new Error(`Gemini request failed (${response.status})`);
+  if (!response.ok) {
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      throw new Error("Invalid or unauthorized Gemini API key. Check your key in Settings.");
+    }
+    throw new Error(`Gemini request failed (HTTP ${response.status}).`);
+  }
   const payload: unknown = await response.json();
   const raw =
     (payload as { candidates?: { content?: { parts?: { text?: string }[] } }[] }).candidates?.[0]
       ?.content?.parts?.[0]?.text ?? "";
   const cleaned = raw.replace(/```json|```/g, "").trim();
-  if (!cleaned) throw new Error("Gemini returned no label data");
-  return normalizeLabel(JSON.parse(cleaned));
+  if (!cleaned) throw new Error("Gemini returned no label data.");
+  const normalized = normalizeLabel(JSON.parse(cleaned));
+  if (!isRecognizedFoodLabel(normalized)) {
+    throw new Error(
+      "No packaged food label was detected in this photo. Upload a clearer photo of a food package label.",
+    );
+  }
+  return normalized;
 }
 
+type ScanPrompt = { kind: "missing_key" } | { kind: "error"; message: string } | null;
+
 function Index() {
-  const view: View = Route.useSearch().view ?? "home";
+  const { view: rawView, invalidView } = Route.useSearch();
+  const view: View = isView(rawView) ? rawView : "home";
   const navigate = Route.useNavigate();
   const [mode, setMode] = useState<AuditMode>("consumer");
   const [apiKey, setApiKey] = useState("");
+  const [showApiKey, setShowApiKey] = useState(false);
   const [image, setImage] = useState<string | null>(null);
   const [fileName, setFileName] = useState("");
   const [loading, setLoading] = useState(false);
   const [report, setReport] = useState<AuditReport | null>(null);
+  const [scanPrompt, setScanPrompt] = useState<ScanPrompt>(null);
   const [notice, setNotice] = useState<{ tone: "info" | "error"; text: string } | null>(null);
   const [dossierOpen, setDossierOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dossierRef = useRef<HTMLDivElement | null>(null);
+  const dossierTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [cameraOn, setCameraOn] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -190,7 +215,18 @@ function Index() {
       streamRef.current = null;
       setCameraOn(false);
     }
+    setLicenseResult(null);
+    setNotice(null);
   }, [view]);
+
+  useEffect(() => {
+    if (invalidView) {
+      setNotice({
+        tone: "info",
+        text: `Unknown view "${invalidView}" — showing Home.`,
+      });
+    }
+  }, [invalidView]);
 
   const closeCamera = () => {
     stopStream();
@@ -229,18 +265,22 @@ function Index() {
     window.scrollTo({ top: 0 });
   }, [view]);
 
+  const today = getLocalTodayDate();
+
   const startAudit = () => {
     if (timer.current) clearTimeout(timer.current);
     setLoading(true);
     setReport(null);
+    setScanPrompt(null);
     setDossierOpen(false);
     setCopied(false);
+    setCopyError(null);
     void navigate({ to: ".", search: { view: "report" } });
   };
 
   const finishWith = (data: LabelData, delay = 700) => {
     timer.current = setTimeout(() => {
-      setReport(runAudit(data));
+      setReport(runAudit(data, getLocalTodayDate()));
       setLoading(false);
     }, delay);
   };
@@ -253,11 +293,13 @@ function Index() {
 
   const onFile = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
+    event.target.value = "";
     if (!file) return;
     if (!file.type.startsWith("image/")) {
       setNotice({ tone: "error", text: "Please choose an image file (JPG, PNG or WEBP)." });
       return;
     }
+    setNotice(null);
     const reader = new FileReader();
     reader.onload = () => {
       setImage(typeof reader.result === "string" ? reader.result : null);
@@ -266,44 +308,69 @@ function Index() {
     reader.readAsDataURL(file);
   };
 
+  const clearImage = () => {
+    setImage(null);
+    setFileName("");
+    setNotice(null);
+  };
+
   const auditUpload = async () => {
     if (!image) return;
     const key = apiKey.trim();
-    startAudit();
     if (!key) {
-      setNotice({
-        tone: "info",
-        text: "No Gemini API key entered, so the photo was not scanned. Showing the offline “Local Bakery” test case instead — paste a key above to read your own label.",
-      });
-      finishWith(PRESETS.missing_lm.data);
+      if (timer.current) clearTimeout(timer.current);
+      setLoading(false);
+      setReport(null);
+      setDossierOpen(false);
+      setScanPrompt({ kind: "missing_key" });
+      void navigate({ to: ".", search: { view: "report" } });
       return;
     }
+    startAudit();
     setNotice(null);
     try {
       const data = await scanWithGemini(key, image);
       finishWith(data, 0);
     } catch (error) {
       console.error(error);
-      setNotice({
-        tone: "error",
-        text: "Live scan failed — please check the Gemini API key and your internet connection. Showing the offline “Expired FSSAI License” test case instead.",
-      });
-      finishWith(PRESETS.expired.data, 0);
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : "Live scan failed — check your Gemini API key in Settings and your internet connection.";
+      setLoading(false);
+      setReport(null);
+      setScanPrompt({ kind: "error", message });
     }
   };
 
-  const dossier = report ? buildDossier(report) : "";
+  const dossier = report ? buildDossier(report, today) : "";
 
   const copyDossier = async () => {
+    setCopyError(null);
     try {
-      await navigator.clipboard.writeText(dossier);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(dossier);
+      } else {
+        throw new Error("Clipboard API unavailable");
+      }
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      setNotice({
-        tone: "error",
-        text: "Could not copy automatically — select the text and copy it manually.",
-      });
+      const el = dossierTextareaRef.current;
+      if (el) {
+        el.focus();
+        el.select();
+        try {
+          if (document.execCommand("copy")) {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 2000);
+            return;
+          }
+        } catch {
+          // ignore and show inline error below
+        }
+      }
+      setCopyError("Could not copy automatically — select the text below and copy it manually.");
     }
   };
 
@@ -312,12 +379,17 @@ function Index() {
     "h-12 w-full rounded-full border border-input bg-muted px-4 text-base outline-hidden placeholder:text-muted-foreground focus:ring-3 focus:ring-ring/40 sm:text-sm";
 
   return (
-    <div className="min-h-screen">
+    <div className="flex min-h-dvh flex-col">
       <header className="sticky top-0 z-30 border-b bg-background/85 pt-[env(safe-area-inset-top)] backdrop-blur-md">
-        <div className="mx-auto flex max-w-xl flex-col items-center gap-3 px-4 pt-4 pb-4">
-          <Link to="/" className="flex flex-col items-center gap-2" aria-label="CodeMark home">
-            <span className="glow-soft flex size-11 items-center justify-center rounded-2xl bg-accent text-primary-glow">
-              <ShieldCheck className="size-6" />
+        <div className="mx-auto flex max-w-xl flex-col items-center gap-2.5 px-4 py-3">
+          <Link
+            to="/"
+            search={{}}
+            className="flex flex-col items-center gap-1.5"
+            aria-label="CodeMark home"
+          >
+            <span className="glow-soft flex size-10 items-center justify-center rounded-2xl bg-accent text-primary-glow">
+              <ShieldCheck className="size-5" />
             </span>
             <h1 className="text-base font-bold tracking-[0.18em] text-primary-glow">CODEMARK</h1>
           </Link>
@@ -328,6 +400,7 @@ function Index() {
             <Search className="pointer-events-none absolute top-1/2 left-4 size-4 -translate-y-1/2 text-muted-foreground" />
             <input
               id="license-number"
+              aria-label="FSSAI license number"
               inputMode="numeric"
               autoComplete="off"
               maxLength={24}
@@ -351,7 +424,7 @@ function Index() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-xl space-y-4 px-4 pt-5 pb-[calc(8rem+env(safe-area-inset-bottom))]">
+      <main className="mx-auto w-full max-w-xl flex-1 space-y-4 px-4 pt-4 pb-6">
         {licenseResult && (
           <section className={cn(card, "animate-rise")} aria-label="License check result">
             <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
@@ -389,6 +462,20 @@ function Index() {
                 <dd className="font-medium">{licenseResult.type}</dd>
               </div>
             </dl>
+            {licenseResult.status.includes("Unverified Format") && (
+              <p className="mt-3 text-xs text-muted-foreground">
+                Offline 14-digit format check only — verify live registration on{" "}
+                <a
+                  href="https://foscos.fssai.gov.in/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-primary-glow underline underline-offset-2"
+                >
+                  foscos.fssai.gov.in
+                </a>
+                .
+              </p>
+            )}
           </section>
         )}
 
@@ -415,24 +502,24 @@ function Index() {
         )}
 
         {view === "home" && (
-          <section className="animate-rise flex flex-col items-center pt-6 text-center">
-            <div className="glow-strong bg-brand-gradient flex size-32 flex-col items-center justify-center gap-1 rounded-3xl text-primary-foreground">
-              <ShieldCheck className="size-12" />
-              <span className="text-sm font-bold tracking-wider">CODEMARK</span>
+          <section className="animate-rise flex flex-col items-center pt-2 text-center">
+            <div className="glow-strong bg-brand-gradient flex size-24 flex-col items-center justify-center gap-1 rounded-3xl text-primary-foreground">
+              <ShieldCheck className="size-9" />
+              <span className="text-xs font-bold tracking-wider">CODEMARK</span>
               <span className="rounded-full bg-background/30 px-2 py-0.5 text-[10px] font-bold tracking-wide">
                 FSSAI + LM
               </span>
             </div>
-            <h2 className="mt-7 text-2xl font-bold">Audit Your Food Label</h2>
-            <p className="mt-2 max-w-xs text-sm text-muted-foreground">
+            <h2 className="mt-4 text-2xl font-bold">Audit Your Food Label</h2>
+            <p className="mt-1.5 max-w-xs text-sm text-muted-foreground">
               Statutory Food Label Auditor &amp; Consumer Grievance Engine. Scan any pack to see if
               it follows FSSAI and Legal Metrology rules.
             </p>
-            <ul className="mt-7 grid w-full max-w-sm grid-cols-2 gap-3">
+            <ul role="list" className="mt-4 grid w-full max-w-sm grid-cols-2 gap-2.5">
               {FEATURES.map((f) => (
-                <li key={f.title} className="card-surface px-3 py-4">
-                  <f.icon className="mx-auto size-7 text-primary-glow" />
-                  <p className="mt-2 text-sm font-semibold">{f.title}</p>
+                <li key={f.title} className="card-surface px-3 py-3">
+                  <f.icon className="mx-auto size-6 text-primary-glow" />
+                  <p className="mt-1.5 text-sm font-semibold">{f.title}</p>
                   <p className="text-xs text-muted-foreground">{f.text}</p>
                 </li>
               ))}
@@ -440,7 +527,7 @@ function Index() {
             <Link
               to="/"
               search={{ view: "scan" }}
-              className="btn-gradient mt-8 inline-flex h-13 items-center gap-3 rounded-full px-8 text-base font-bold"
+              className="btn-gradient mt-5 inline-flex h-12 items-center gap-2.5 rounded-full px-7 text-base font-bold"
             >
               <ScanLine className="size-5" />
               Scan a Label
@@ -448,7 +535,7 @@ function Index() {
             <Link
               to="/"
               search={{ view: "samples" }}
-              className="mt-4 inline-flex min-h-11 items-center gap-1.5 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+              className="mt-2 inline-flex min-h-10 items-center gap-1.5 text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
             >
               <Sparkles className="size-3.5 text-primary-glow" />
               Or try a ready-made demo sample
@@ -559,14 +646,27 @@ function Index() {
               />
             </label>
             {!cameraOn && (
-              <button
-                type="button"
-                onClick={openCamera}
-                className="mt-3 flex h-12 w-full items-center justify-center gap-2 rounded-full border border-primary/50 bg-primary-soft text-sm font-bold text-accent-foreground transition-colors hover:border-primary"
-              >
-                <Camera className="size-4" />
-                {image ? "Retake with Live Camera" : "Use Live Camera"}
-              </button>
+              <div className={cn("mt-3 grid gap-2", image ? "grid-cols-[minmax(0,1fr)_auto]" : "")}>
+                <button
+                  type="button"
+                  onClick={openCamera}
+                  className="flex h-12 w-full items-center justify-center gap-2 rounded-full border border-primary/50 bg-primary-soft text-sm font-bold text-accent-foreground transition-colors hover:border-primary"
+                >
+                  <Camera className="size-4" />
+                  {image ? "Retake with Live Camera" : "Use Live Camera"}
+                </button>
+                {image && (
+                  <button
+                    type="button"
+                    onClick={clearImage}
+                    aria-label="Remove uploaded photo"
+                    className="flex h-12 items-center justify-center gap-1.5 rounded-full border px-4 text-sm font-semibold text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    <Trash2 className="size-4" />
+                    Remove
+                  </button>
+                )}
+              </div>
             )}
             <button
               type="button"
@@ -581,11 +681,23 @@ function Index() {
               )}
               Audit Label Compliance
             </button>
-            {!image && (
+            {!image ? (
               <p className="mt-3 text-center text-xs text-muted-foreground">
                 Upload or capture a label photo to enable the audit.
               </p>
-            )}
+            ) : !apiKey.trim() ? (
+              <p className="mt-3 text-center text-xs text-muted-foreground">
+                Live photo reading needs a Gemini API key in{" "}
+                <Link
+                  to="/"
+                  search={{ view: "settings" }}
+                  className="font-semibold text-primary-glow underline underline-offset-2"
+                >
+                  Settings
+                </Link>
+                .
+              </p>
+            ) : null}
           </section>
         )}
 
@@ -611,7 +723,73 @@ function Index() {
               </div>
             )}
 
-            {!loading && !report && (
+            {!loading && !report && scanPrompt?.kind === "missing_key" && (
+              <div className="mt-4 flex flex-col items-center gap-3 rounded-2xl border border-primary/40 bg-muted p-5 text-center">
+                {image && (
+                  <img
+                    src={image}
+                    alt="Queued package label photo"
+                    className="h-32 w-full rounded-xl object-contain"
+                  />
+                )}
+                <p className="text-sm font-bold">Gemini API Key Needed for Live Photo Scan</p>
+                <p className="max-w-sm text-xs text-muted-foreground">
+                  No Gemini API key is set, so{" "}
+                  <span className="font-medium text-foreground">{fileName || "your photo"}</span>{" "}
+                  was not scanned. Add your key in Settings to run OCR on this photo, or preview an
+                  offline demo sample instead.
+                </p>
+                <div className="mt-1 flex w-full flex-col gap-2 sm:flex-row sm:justify-center">
+                  <Link
+                    to="/"
+                    search={{ view: "settings" }}
+                    className="btn-gradient inline-flex h-11 items-center justify-center gap-2 rounded-full px-5 text-sm font-bold"
+                  >
+                    <Settings className="size-4" />
+                    Add Key in Settings
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => runPreset("missing_lm")}
+                    className="inline-flex h-11 items-center justify-center gap-2 rounded-full border bg-card px-5 text-sm font-semibold hover:bg-accent"
+                  >
+                    <Sparkles className="size-4 text-primary-glow" />
+                    Run Demo Sample
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!loading && !report && scanPrompt?.kind === "error" && (
+              <div
+                role="alert"
+                className="mt-4 flex flex-col items-center gap-3 rounded-2xl border border-destructive/40 bg-danger-soft p-5 text-center"
+              >
+                <AlertTriangle className="size-10 text-destructive" />
+                <p className="text-sm font-bold text-destructive">Live Label Scan Failed</p>
+                <p className="max-w-sm text-xs text-foreground">{scanPrompt.message}</p>
+                <div className="mt-1 flex w-full flex-col gap-2 sm:flex-row sm:justify-center">
+                  <Link
+                    to="/"
+                    search={{ view: "settings" }}
+                    className="btn-gradient inline-flex h-11 items-center justify-center gap-2 rounded-full px-5 text-sm font-bold"
+                  >
+                    <Settings className="size-4" />
+                    Check Key in Settings
+                  </Link>
+                  <Link
+                    to="/"
+                    search={{ view: "scan" }}
+                    className="inline-flex h-11 items-center justify-center gap-2 rounded-full border bg-card px-5 text-sm font-semibold hover:bg-accent"
+                  >
+                    <ImageUp className="size-4" />
+                    Back to Scan
+                  </Link>
+                </div>
+              </div>
+            )}
+
+            {!loading && !report && !scanPrompt && (
               <div className="mt-4 flex min-h-72 flex-col items-center justify-center gap-3 rounded-2xl border border-dashed bg-muted p-6 text-center">
                 <ClipboardCheck className="size-12 text-primary-glow" />
                 <p className="text-sm font-semibold">No audit has been run yet</p>
@@ -665,10 +843,16 @@ function Index() {
                 Close
               </button>
             </div>
+            {copyError && (
+              <p role="alert" className="mt-2 text-xs text-destructive">
+                {copyError}
+              </p>
+            )}
             <label htmlFor="dossier-text" className="sr-only">
               Complaint text
             </label>
             <textarea
+              ref={dossierTextareaRef}
               id="dossier-text"
               readOnly
               value={dossier}
@@ -726,15 +910,47 @@ function Index() {
               <label htmlFor="gemini-key" className="sr-only">
                 Gemini API Key
               </label>
-              <input
-                id="gemini-key"
-                type="password"
-                autoComplete="off"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="Optional: Gemini API Key (AIza...)"
-                className={cn(fieldClass, "mt-4")}
-              />
+              <div className="relative mt-4">
+                <input
+                  id="gemini-key"
+                  aria-label="Gemini API Key"
+                  type={showApiKey ? "text" : "password"}
+                  autoComplete="off"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder="Optional: Gemini API Key (AIza...)"
+                  className={cn(fieldClass, apiKey ? "pr-24" : "pr-12")}
+                />
+                <div className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-1">
+                  {apiKey && (
+                    <button
+                      type="button"
+                      onClick={() => setApiKey("")}
+                      aria-label="Clear Gemini API Key"
+                      className="flex size-9 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowApiKey((v) => !v)}
+                    aria-label={showApiKey ? "Hide Gemini API Key" : "Show Gemini API Key"}
+                    className="flex size-9 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    {showApiKey ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                  </button>
+                </div>
+              </div>
+              <p role="status" className="mt-2.5 text-xs text-muted-foreground">
+                {apiKey.trim() ? (
+                  <span className="font-medium text-success">
+                    Key active in memory — live photo scanning enabled.
+                  </span>
+                ) : (
+                  "No key entered — demo samples only."
+                )}
+              </p>
             </section>
           </>
         )}
@@ -742,9 +958,12 @@ function Index() {
 
       <nav
         aria-label="Main"
-        className="fixed inset-x-0 bottom-[calc(1rem+env(safe-area-inset-bottom))] z-40 px-4"
+        className="sticky bottom-0 z-40 mt-auto px-4 pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
       >
-        <ul className="mx-auto grid h-16 max-w-md grid-cols-5 items-center rounded-full border bg-card/90 px-2 shadow-2xl backdrop-blur-md">
+        <ul
+          role="list"
+          className="mx-auto grid h-16 max-w-md grid-cols-5 items-center rounded-full border bg-card/90 px-2 shadow-2xl backdrop-blur-md"
+        >
           {NAV.map((item) => {
             const active = view === item.view;
             return (
@@ -753,16 +972,19 @@ function Index() {
                   <Link
                     to="/"
                     search={{ view: "scan" }}
+                    activeOptions={{ exact: true, includeSearch: true }}
                     aria-label="Scan"
                     aria-current={active ? "page" : undefined}
-                    className="btn-gradient glow-strong flex size-16 -translate-y-3 items-center justify-center rounded-full"
+                    className="btn-gradient glow-strong flex size-16 -translate-y-3 flex-col items-center justify-center gap-0.5 rounded-full"
                   >
-                    <ScanLine className="size-7" />
+                    <ScanLine className="size-6" />
+                    <span className="text-[10px] leading-none font-bold">Scan</span>
                   </Link>
                 ) : (
                   <Link
                     to="/"
                     search={item.view === "home" ? {} : { view: item.view }}
+                    activeOptions={{ exact: true, includeSearch: true }}
                     aria-current={active ? "page" : undefined}
                     className={cn(
                       "flex min-h-12 min-w-12 flex-col items-center justify-center gap-0.5 rounded-full text-[10px] font-medium transition-colors",
@@ -894,7 +1116,7 @@ function Results({
       {/* Checklist */}
       <div className="rounded-2xl border p-4">
         <h3 className="text-sm font-bold">FSSAI (2020) &amp; Legal Metrology Checklist</h3>
-        <ul className="mt-3 divide-y">
+        <ul role="list" className="mt-3 divide-y">
           {checks.map((check) => (
             <li key={check.id} className="flex gap-3 py-3 first:pt-0 last:pb-0">
               {check.passed ? (
@@ -960,7 +1182,7 @@ function Results({
       ) : (
         <div className="rounded-2xl border border-warning/40 bg-warning-soft p-4">
           <p className="text-sm font-bold text-warning">Pre-Print Remediation Checklist</p>
-          <ul className="mt-2 list-disc space-y-1.5 pl-5 text-sm">
+          <ul role="list" className="mt-2 list-disc space-y-1.5 pl-5 text-sm">
             {failures.map((f) => (
               <li key={f.id}>
                 <span className="font-semibold">{f.title}:</span> {f.industryNote}

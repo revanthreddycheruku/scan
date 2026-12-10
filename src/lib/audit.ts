@@ -16,11 +16,20 @@ export interface LabelData {
   trans_fat_declared: boolean;
   allergen_declared: boolean;
   customer_care: string;
+  is_food_label?: boolean;
 }
 
 export type PresetKey = "compliant" | "expired" | "missing_lm";
 
 export const REFERENCE_DATE = "2026-12-09";
+
+/** Format a Date in local calendar YYYY-MM-DD for live regulatory date checks. */
+export function getLocalTodayDate(now: Date = new Date()): string {
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
 
 export const PRESETS: Record<PresetKey, { label: string; data: LabelData }> = {
   compliant: {
@@ -110,7 +119,13 @@ export function checkRegistry(license: string): RegistryRecord {
       active: true,
     };
   }
-  return { digits, status: "INVALID / MISSING", expiry: "N/A", type: "Unregistered", active: false };
+  return {
+    digits,
+    status: "INVALID / MISSING",
+    expiry: "N/A",
+    type: "Unregistered",
+    active: false,
+  };
 }
 
 export interface CheckResult {
@@ -243,8 +258,7 @@ export function runAudit(input: LabelData, referenceDate: string = REFERENCE_DAT
         : lmDetail.charAt(0).toUpperCase() + lmDetail.slice(1) + ".",
     consumerNote:
       "The price or quantity declaration is not as the law requires, so you may be overcharged or short-weighted.",
-    industryNote:
-      "Print 'MRP ₹__ (Incl. of all taxes)' and the net quantity in g, kg, ml or l.",
+    industryNote: "Print 'MRP ₹__ (Incl. of all taxes)' and the net quantity in g, kg, ml or l.",
   });
 
   // 5. Veg / Non-veg
@@ -293,7 +307,8 @@ export function runAudit(input: LabelData, referenceDate: string = REFERENCE_DAT
       ? `Consumer care: ${text(data.customer_care)}.`
       : "No consumer care phone number or e-mail is printed.",
     consumerNote: "There is no way to contact the manufacturer with a complaint.",
-    industryNote: "Print a consumer care phone number and e-mail address with the manufacturer's name and address.",
+    industryNote:
+      "Print a consumer care phone number and e-mail address with the manufacturer's name and address.",
   });
 
   const passedCount = checks.filter((c) => c.passed).length;
@@ -314,6 +329,10 @@ export function normalizeLabel(raw: unknown): LabelData {
     const v = r[key];
     return v === null || v === undefined ? "" : String(v).trim();
   };
+  const hasFoodFlag =
+    typeof r["is_food_label"] === "boolean" ||
+    r["is_food_label"] === "true" ||
+    r["is_food_label"] === "false";
   return {
     product_name: s("product_name") || "Unidentified Product",
     manufacturer: s("manufacturer") || "Manufacturer not found on label",
@@ -328,7 +347,26 @@ export function normalizeLabel(raw: unknown): LabelData {
     trans_fat_declared: bool(r["trans_fat_declared"]),
     allergen_declared: bool(r["allergen_declared"]),
     customer_care: s("customer_care"),
+    ...(hasFoodFlag ? { is_food_label: bool(r["is_food_label"]) } : {}),
   };
+}
+
+/** Check whether OCR output represents an actual packaged food label rather than a non-food image. */
+export function isRecognizedFoodLabel(data: LabelData): boolean {
+  if (data.is_food_label === false) return false;
+  const hasName = data.product_name !== "" && data.product_name !== "Unidentified Product";
+  const hasMfr =
+    data.manufacturer !== "" && data.manufacturer !== "Manufacturer not found on label";
+  const hasFields = [
+    data.fssai_license,
+    data.batch_number,
+    data.mfg_date,
+    data.expiry_date,
+    data.mrp,
+    data.net_quantity,
+    data.customer_care,
+  ].some((v) => text(v).length > 0);
+  return hasName || hasMfr || hasFields;
 }
 
 export function buildDossier(report: AuditReport, referenceDate: string = REFERENCE_DATE): string {

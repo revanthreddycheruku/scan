@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { PRESETS, checkRegistry, runAudit } from "@/lib/audit";
+import {
+  PRESETS,
+  checkRegistry,
+  getLocalTodayDate,
+  isRecognizedFoodLabel,
+  normalizeLabel,
+  runAudit,
+} from "@/lib/audit";
 
 describe("FoSCoS registry check", () => {
   it("returns the mock records for the known licenses", () => {
@@ -77,5 +84,21 @@ describe("label audit", () => {
     expect(
       runAudit({ ...PRESETS.compliant.data, net_quantity: "4 pcs" }).failures.map((f) => f.id),
     ).toEqual(["legal_metrology"]);
+  });
+
+  it("formats local calendar dates as YYYY-MM-DD", () => {
+    expect(getLocalTodayDate(new Date(2026, 11, 10, 21, 30))).toBe("2026-12-10");
+    expect(getLocalTodayDate(new Date(2026, 0, 5, 8, 5))).toBe("2026-01-05");
+  });
+
+  it("flags non-food or empty OCR outputs", () => {
+    const nonFood = normalizeLabel({ is_food_label: false, product_name: "Blue Sky" });
+    expect(isRecognizedFoodLabel(nonFood)).toBe(false);
+
+    const empty = normalizeLabel({});
+    expect(isRecognizedFoodLabel(empty)).toBe(false);
+
+    const valid = normalizeLabel({ is_food_label: true, product_name: "Masala Oats" });
+    expect(isRecognizedFoodLabel(valid)).toBe(true);
   });
 });
